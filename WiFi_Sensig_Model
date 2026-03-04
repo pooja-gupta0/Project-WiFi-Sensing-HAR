@@ -1,0 +1,218 @@
+from google.colab import drive
+drive.mount('/content/drive')
+
+import os, glob
+import torch
+import numpy as np
+from torch.utils.data import Dataset, DataLoader
+from sklearn.model_selection import train_test_split
+from sklearn.utils.class_weight import compute_class_weight
+from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay
+from collections import Counter, defaultdict
+import torch.nn as nn
+import matplotlib.pyplot as plt
+
+DATASET_PATH = "/content/drive/MyDrive/data1"
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+all_pt_files = sorted(glob.glob(os.path.join(DATASET_PATH, "*.pt")))
+
+clean_pt_files = []
+bad_pt_files = []
+
+for f in all_pt_files:
+    try:
+        obj = torch.load(f)
+        if isinstance(obj, tuple) and len(obj) == 2:
+            clean_pt_files.append(f)
+        else:
+            bad_pt_files.append(f)
+    except:
+        bad_pt_files.append(f)
+
+print("Clean PT files :", len(clean_pt_files))
+print("Bad PT files   :", len(bad_pt_files))
+
+train_files, test_files = train_test_split(
+    clean_pt_files, test_size=0.2, random_state=42
+)
+
+print("Train files:", len(train_files))
+print("Test files :", len(test_files))
+
+class CSIDataset(Dataset):
+    def __init__(self, files):
+        self.files = files
+
+    def __len__(self):
+        return len(self.files)
+
+    def __getitem__(self, idx):
+        data, label = torch.load(self.files[idx])
+        data = (data - data.mean()) / (data.std() + 1e-8)
+        return data.float(), torch.tensor(label, dtype=torch.long)
+
+train_loader = DataLoader(
+    CSIDataset(train_files),
+    batch_size=8,
+    shuffle=True,
+    drop_last=True
+)
+
+test_loader = DataLoader(
+    CSIDataset(test_files),
+    batch_size=16,
+    shuffle=False
+)
+
+class CNN_BiLSTM_HAR(nn.Module):
+    def __init__(self, input_size=90, cnn_out=128, hidden_size=256, num_classes=12):
+        super().__init__()
+
+        self.cnn = nn.Sequential(
+            nn.Conv1d(input_size, 64, 3, padding=1),
+            nn.BatchNorm1d(64),
+            nn.ReLU(),
+            nn.Conv1d(64, cnn_out, 3, padding=1),
+            nn.BatchNorm1d(cnn_out),
+            nn.ReLU(),
+            nn.Dropout(0.5)
+        )
+
+        self.lstm = nn.LSTM(
+            cnn_out, hidden_size,
+            batch_first=True, bidirectional=True
+        )
+
+        self.fc = nn.Sequential(
+            nn.Linear(hidden_size*2, 128),
+            nn.ReLU(),
+            nn.Dropout(0.5),
+            nn.Linear(128, num_classes)
+        )
+
+    def forward(self, x):
+        x = x.transpose(1,2)
+        x = self.cnn(x)
+        x = x.transpose(1,2)
+        x,_ = self.lstm(x)
+        return self.fc(x[:,-1])
+
+def extract_label(pt_file):
+    return int(torch.load(pt_file)[1])
+
+train_labels = [extract_label(f) for f in train_files]
+print("Train label distribution:", Counter(train_labels))
+
+all_classes = np.arange(12)
+weights = compute_class_weight(
+    class_weight="balanced",
+    classes=all_classes,
+    y=train_labels
+)
+
+model = CNN_BiLSTM_HAR().to(device)
+
+criterion = nn.CrossEntropyLoss(
+    weight=torch.tensor(weights, dtype=torch.float32).to(device)
+)
+
+optimizer = torch.optim.Adam(model.parameters(), lr=5e-5)
+
+EPOCHS = 100
+
+
+for epoch in range(EPOCHS):
+    model.train()
+    correct, total, loss_sum = 0, 0, 0
+
+    for X, y in train_loader:
+        X, y = X.to(device), y.to(device)
+
+        optimizer.zero_grad()
+        out = model(X)
+        loss = criterion(out, y)
+        loss.backward()
+        optimizer.step()
+
+        loss_sum += loss.item()
+        correct += (out.argmax(1) == y).sum().item()
+        total += y.size(0)
+
+    train_acc = 100 * correct / total
+
+    # Validation
+    model.eval()
+    correct, total = 0, 0
+    with torch.no_grad():
+        for X, y in test_loader:
+            X, y = X.to(device), y.to(device)
+            out = model(X)
+            correct += (out.argmax(1) == y).sum().item()
+            total += y.size(0)
+
+    val_acc = 100 * correct / total
+
+    print(f"Epoch {epoch+1}/{EPOCHS} | Train: {train_acc:.2f}% | Val: {val_acc:.2f}%")
+
+label_names = {
+    0: "Sit still", 1: "Fall down", 2: "Lie down", 3: "Stand still",
+    4: "Fall from standing", 5: "Walk Tx→Rx", 6: "Turn",
+    7: "Walk Rx→Tx", 8: "Turn again",
+    9: "Stand up", 10: "Sit down", 11: "Pick up pen"
+}
+
+model.eval()
+class_correct = defaultdict(int)
+class_total = defaultdict(int)
+
+with torch.no_grad():
+    for X, y in test_loader:
+        X, y = X.to(device), y.to(device)
+        preds = model(X).argmax(1)
+        for t, p in zip(y, preds):
+            class_total[int(t)] += 1
+            if t == p:
+                class_correct[int(t)] += 1
+
+print("\nPer-Class Accuracy:")
+for c in sorted(class_total):
+    acc = 100 * class_correct[c] / class_total[c]
+    print(f"{c:2d} | {label_names[c]:20s} → {acc:6.2f}%")
+
+y_true, y_pred = [], []
+
+with torch.no_grad():
+    for X, y in test_loader:
+        X, y = X.to(device), y.to(device)
+        pred = model(X).argmax(1)
+        y_true.extend(y.cpu().numpy())
+        y_pred.extend(pred.cpu().numpy())
+
+cm = confusion_matrix(y_true, y_pred)
+disp = ConfusionMatrixDisplay(cm, display_labels=label_names.values())
+disp.plot(xticks_rotation=90, cmap="Blues")
+plt.title("Confusion Matrix")
+plt.show()
+
+def predict_from_pt(pt_file, model):
+    model.eval()
+    data, _ = torch.load(pt_file)
+
+    data = (data - data.mean()) / (data.std() + 1e-8)
+    data = data.unsqueeze(0).to(device)
+
+    with torch.no_grad():
+        out = model(data)
+        probs = torch.softmax(out, dim=1)[0].cpu().numpy()
+        pred = out.argmax(1).item()
+
+    return pred, probs
+
+
+# Example
+pt_test = train_files[0]
+pred, conf = predict_from_pt(pt_test, model)
+
+print("Predicted:", label_names[pred])
+print("Confidence:", np.round(conf, 3))
